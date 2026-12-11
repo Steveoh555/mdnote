@@ -40,7 +40,7 @@
 
   --reading-font-size: 16px;
   --editor-font-size: 14px;
-  --content-width: 720px;
+  --content-width: 1440px;
 }
 
 :root[data-theme="dark"] {

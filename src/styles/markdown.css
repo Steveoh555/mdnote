@@ -38,16 +38,19 @@
 .md ul ul, .md ol ol, .md ul ol, .md ol ul { margin-bottom: 0; }
 
 .md .task-list { list-style: none; padding-left: 0.4em; }
-.md .task-item { display: flex; align-items: flex-start; gap: 0.55em; }
+/* The box hangs in the left indent and the text flows as normal inline text. (A flex row made
+   every text run and <strong> in a tight item its own column.) */
+.md .task-item { padding-left: 1.6em; }
 .md .task-item > p { margin: 0; }
 .md .task-box {
   appearance: none;
+  display: inline-block;
   width: 1.05em; height: 1.05em;
-  margin: 0.35em 0 0;
+  margin: 0 0.55em 0 -1.6em;
+  vertical-align: -0.15em;
   border: 1.5px solid var(--border-strong);
   border-radius: 3px;
   background: var(--bg);
-  flex: none;
   cursor: pointer;
   position: relative;
 }

@@ -17,7 +17,7 @@ if (import.meta.env.PROD && window.top !== window.self) {
   try { window.top.location = window.location.href; } catch { document.documentElement.hidden = true; }
 }
 
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 const MD_FILE_RE = /\.(md|markdown|mdx|txt)$/i;
 const $ = (id) => document.getElementById(id);
 
@@ -138,7 +138,7 @@ function applySettings() {
   document.documentElement.style.setProperty('--split-ratio', String(settings.splitRatio));
   document.documentElement.style.setProperty(
     '--content-width',
-    { narrow: '620px', normal: '720px', wide: '960px' }[settings.width] || '720px',
+    { narrow: '1240px', normal: '1440px', wide: '1920px' }[settings.width] || '1440px',
   );
   setLanguage(settings.lang);
   el.preview.dataset.empty = t('preview.empty');
