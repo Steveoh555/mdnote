@@ -6,6 +6,8 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { Menu, Submenu, MenuItem, PredefinedMenuItem } from '@tauri-apps/api/menu';
 import { join, basename, dirname } from '@tauri-apps/api/path';
 
 const MD_FILTER = [{ name: 'Markdown', extensions: ['md', 'markdown', 'mdx', 'txt'] }];
@@ -146,6 +148,50 @@ export async function launchFile() {
 
 export function onOpenFile(handler) {
   return listen('open-file', (e) => handler(e.payload));
+}
+
+// The native title bar shows the document (and its unsaved dot), like document.title in a browser.
+export function setWindowTitle(title) {
+  getCurrentWindow().setTitle(title).catch(() => { /* window not ready */ });
+}
+
+export const isMac = /Mac/.test(navigator.userAgent);
+
+// macOS menu bar with the app's commands. `cmd(name)` runs a command; `t` gives the labels.
+// Edit and Window use the system's own items, as the default Tauri menu did.
+export async function installMacMenu(cmd, t) {
+  const item = (text, accelerator, name) => MenuItem.new({ text, accelerator, action: () => cmd(name) });
+  const sys = (name) => PredefinedMenuItem.new({ item: name });
+  const app = await Submenu.new({ text: 'MDnote', items: await Promise.all([
+    item(t('menu.settings'), 'CmdOrCtrl+,', 'settings'),
+    sys('Separator'), sys('Services'), sys('Separator'),
+    sys('Hide'), sys('HideOthers'), sys('ShowAll'), sys('Separator'), sys('Quit'),
+  ]) });
+  const file = await Submenu.new({ text: t('menu.file'), items: await Promise.all([
+    item(t('sidebar.newDoc'), 'CmdOrCtrl+N', 'n'),
+    item(t('sidebar.openFile'), 'CmdOrCtrl+O', 'o'),
+    item(t('sidebar.openFolder'), null, 'folder'),
+    sys('Separator'),
+    item(t('sidebar.save'), 'CmdOrCtrl+S', 's'),
+    item(t('sidebar.saveAs'), 'CmdOrCtrl+Shift+S', 'S'),
+    sys('Separator'),
+    item(t('menu.exportHtml'), null, 'html'),
+    item(t('menu.exportPdf'), 'CmdOrCtrl+P', 'p'),
+    sys('Separator'), sys('CloseWindow'),
+  ]) });
+  const edit = await Submenu.new({ text: t('menu.edit'), items: await Promise.all([
+    sys('Undo'), sys('Redo'), sys('Separator'), sys('Cut'), sys('Copy'), sys('Paste'), sys('SelectAll'),
+    sys('Separator'), item(t('menu.find'), 'CmdOrCtrl+F', 'f'),
+  ]) });
+  const view = await Submenu.new({ text: t('menu.view'), items: await Promise.all([
+    item(t('view.read'), 'CmdOrCtrl+1', '1'),
+    item(t('view.edit'), 'CmdOrCtrl+2', '2'),
+    item(t('view.split'), 'CmdOrCtrl+3', '3'),
+    sys('Separator'), sys('Fullscreen'),
+  ]) });
+  const win = await Submenu.new({ text: t('menu.window'), items: await Promise.all([sys('Minimize'), sys('Maximize')]) });
+  const menu = await Menu.new({ items: [app, file, edit, view, win] });
+  await menu.setAsAppMenu();
 }
 
 // Files dropped on the window arrive through Tauri (with their real paths) rather than as

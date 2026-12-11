@@ -108,12 +108,13 @@
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 4px;
-  padding: 2px 7px;
+  min-height: 24px;
+  padding: 3px 8px;
   cursor: pointer;
   opacity: 0;
   transition: opacity 0.12s;
 }
-.md pre:hover .code__copy { opacity: 1; }
+.md pre:hover .code__copy, .md .code__copy:focus-visible { opacity: 1; }
 .md .code__copy:hover { color: var(--text); border-color: var(--border-strong); }
 
 .md pre.mermaid {

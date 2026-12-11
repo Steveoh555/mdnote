@@ -17,7 +17,7 @@ if (import.meta.env.PROD && window.top !== window.self) {
   try { window.top.location = window.location.href; } catch { document.documentElement.hidden = true; }
 }
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const MD_FILE_RE = /\.(md|markdown|mdx|txt)$/i;
 const $ = (id) => document.getElementById(id);
 
@@ -196,6 +196,7 @@ function updateFileName() {
   const name = state.name || t('untitled');
   el.fileName.textContent = name;
   document.title = `${state.dirty ? '• ' : ''}${name} – MDnote`;
+  native?.setWindowTitle(document.title);
   el.dirtyDot.hidden = !state.dirty;
   el.btnSaveQuick.hidden = !(state.dirty && el.app.dataset.view === 'read');
 }
@@ -839,7 +840,10 @@ el.setOutline.addEventListener('change', () => setOutlineVisible(el.setOutline.c
 el.btnGuide.addEventListener('click', () => { el.settingsDialog.close(); openTutorial(false); });
 
 el.setTheme.addEventListener('change', () => { settings.theme = el.setTheme.value; persistSettings(); applySettings(); render(); });
-el.setLang.addEventListener('change', () => { settings.lang = el.setLang.value; persistSettings(); applySettings(); render(); });
+el.setLang.addEventListener('change', () => {
+  settings.lang = el.setLang.value; persistSettings(); applySettings(); render();
+  if (native?.isMac) native.installMacMenu(menuCommand, t).catch(console.warn);
+});
 const FONT_MIN = 12, FONT_MAX = 30, FONT_DEFAULT = 16;
 function setFontSize(px) {
   const n = Math.min(FONT_MAX, Math.max(FONT_MIN, Math.round(Number(px) || FONT_DEFAULT)));
@@ -940,6 +944,7 @@ window.addEventListener('keydown', (e) => {
     '+': () => bumpFont(1),
     '-': () => bumpFont(-1),
     0: () => { setFontSize(FONT_DEFAULT); setEditorFontSize(EFONT_DEFAULT); },
+    ',': () => el.settingsDialog.showModal(),
     1: () => setView('read'),
     2: () => setView('edit'),
     3: () => setView('split'),
@@ -948,8 +953,26 @@ window.addEventListener('keydown', (e) => {
     k: inEditor ? FORMAT_ACTIONS.link : null,
   };
   const fn = map[k];
-  if (fn) { e.preventDefault(); fn(); }
+  if (fn) { e.preventDefault(); runCommand(k === 's' && e.shiftKey ? 'S' : k, fn); }
 });
+
+// On macOS a shortcut can reach the page both as the menu's key equivalent and as a keydown;
+// the same command again within a moment is the same key press.
+let lastCommand = { name: '', at: 0 };
+function runCommand(name, fn) {
+  const now = Date.now();
+  if (lastCommand.name === name && now - lastCommand.at < 400) return;
+  lastCommand = { name, at: now };
+  fn();
+}
+
+const MENU_COMMANDS = {
+  n: newDocument, o: openFile, s: saveFile, S: saveFileAs, f: openSearch, p: exportPdf,
+  folder: openFolder, html: exportHtml,
+  1: () => setView('read'), 2: () => setView('edit'), 3: () => setView('split'),
+  settings: () => el.settingsDialog.showModal(),
+};
+const menuCommand = (name) => MENU_COMMANDS[name] && runCommand(name, MENU_COMMANDS[name]);
 
 el.searchInput.addEventListener('input', runSearch);
 el.searchInput.addEventListener('keydown', (e) => {
@@ -1234,6 +1257,7 @@ async function initNative() {
     }
   };
   native.onOpenFile(openPath);
+  if (native.isMac) native.installMacMenu(menuCommand, t).catch(console.warn);
   native.onDrop({
     enter: () => el.app.classList.add('dragging'),
     leave: () => el.app.classList.remove('dragging'),
