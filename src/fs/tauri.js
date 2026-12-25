@@ -1,6 +1,6 @@
 // Native backend for the Tauri desktop build.
-import { open, save } from '@tauri-apps/plugin-dialog';
-import { readFile, writeFile, readDir, stat } from '@tauri-apps/plugin-fs';
+import { open, save, confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
+import { readFile, writeFile, stat } from '@tauri-apps/plugin-fs';
 import { decodeBytes, encodeText } from './encoding.js';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
@@ -8,18 +8,23 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Menu, Submenu, MenuItem, PredefinedMenuItem } from '@tauri-apps/api/menu';
-import { join, basename, dirname } from '@tauri-apps/api/path';
 
 const MD_FILTER = [{ name: 'Markdown', extensions: ['md', 'markdown', 'mdx', 'txt'] }];
-const MD_RE = /\.(md|markdown|mdx)$/i;
 
 export const capabilities = { folders: true };
 
-// Paths chosen by the user (dialogs, argv, folder trees) are added to the fs scope at
-// runtime; the capability file no longer grants blanket access to the whole disk.
-async function allowPath(path, recursive = false) {
-  try { await invoke('allow_path', { path, recursive }); } catch (e) { console.warn('allow_path', e); }
+// Documents the user opens are added to the fs scope at runtime (Rust accepts document files
+// only); the capability file grants no blanket access to the disk.
+async function allowPath(path) {
+  try { await invoke('allow_path', { path }); } catch (e) { console.warn('allow_path', e); }
 }
+
+export function confirm(message, okLabel, cancelLabel) {
+  return confirmDialog(message, { title: 'MDnote', kind: 'warning', okLabel, cancelLabel });
+}
+
+const baseName = (path) => path.split(/[\\/]/).pop();
+const dirName = (path) => path.slice(0, -baseName(path).length - 1);
 
 async function fileMtime(path) {
   try { const s = await stat(path); return s.mtime ? new Date(s.mtime).getTime() : null; } catch { return null; }
@@ -27,11 +32,15 @@ async function fileMtime(path) {
 
 async function docFromPath(path) {
   await allowPath(path);
+  // Time first, content second: if another program is still writing the file, the next check
+  // sees a newer time and reads it again.
+  const mtime = await fileMtime(path);
   const { text, encoding, bom } = decodeBytes(await readFile(path));
-  return { name: await basename(path), text, ref: { kind: 'path', path }, key: 'p:' + path, encoding, bom, mtime: await fileMtime(path), dir: await dirname(path) };
+  return { name: baseName(path), text, ref: { kind: 'path', path }, key: 'p:' + path, encoding, bom, mtime, dir: dirName(path) };
 }
 
-export function assetUrl(absPath) { return convertFileSrc(absPath); }
+// Served by the docimg protocol in lib.rs: images in the folder of an opened document.
+export function assetUrl(absPath) { return convertFileSrc(absPath, 'docimg'); }
 
 // Join a document folder and a relative path without touching the disk (sync, for rendering).
 export function resolvePath(dir, rel) {
@@ -77,7 +86,7 @@ export async function saveFileAs(name, text, opts = {}) {
   if (!path) return null;
   await allowPath(path);
   await writeFile(path, encodeText(text, opts.bom));
-  return { ref: { kind: 'path', path }, name: await basename(path), key: 'p:' + path, mtime: await fileMtime(path) };
+  return { ref: { kind: 'path', path }, name: baseName(path), key: 'p:' + path, mtime: await fileMtime(path), dir: dirName(path) };
 }
 
 // Used for exports (HTML). Asks where to save instead of "downloading".
@@ -85,7 +94,6 @@ export async function download(name, text) {
   const ext = name.split('.').pop();
   const path = await save({ defaultPath: name, filters: [{ name: ext.toUpperCase(), extensions: [ext] }] });
   if (!path) return false;
-  await allowPath(path);
   await writeFile(path, encodeText(text));
   return true;
 }
@@ -96,33 +104,28 @@ export async function openFolder() {
   return openFolderPath(dir);
 }
 
-// Also used to restore the last folder on launch.
+// Also used to restore the last folder on launch. Rust walks the folder in one call.
 export async function openFolderPath(dir) {
-  await allowPath(dir, true);
-  const name = await basename(dir);
-  const tree = await readTree(dir, name, 0);
-  return { name, tree, root: dir };
+  const files = await invoke('list_folder', { root: dir });
+  const sep = dir.includes('\\') ? '\\' : '/';
+  const root = dir.endsWith(sep) ? dir.slice(0, -1) : dir;
+  const name = baseName(root) || root;
+  return { name, tree: toTree(files.map((f) => f.split(sep)), root, name, sep), root: dir };
 }
 
-async function readTree(dir, path, depth) {
-  const entries = await readDir(dir);
-  const dirs = [];
-  const files = [];
-  for (const e of entries) {
-    if (e.name.startsWith('.') || e.name === 'node_modules') continue;
-    if (e.isDirectory) {
-      if (depth < 4) dirs.push(e);
-    } else if (MD_RE.test(e.name)) {
-      files.push({ type: 'file', name: e.name, path: path + '/' + e.name, ref: { kind: 'path', path: await join(dir, e.name) } });
-    }
-  }
+// Relative paths (as lists of names) -> nested nodes, folders first, natural order.
+function toTree(files, dir, path, sep) {
   const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-  const children = [];
-  for (const d of dirs.sort(byName)) {
-    const sub = await readTree(await join(dir, d.name), path + '/' + d.name, depth + 1);
-    if (sub.length) children.push({ type: 'dir', name: d.name, path: path + '/' + d.name, children: sub });
+  const folders = new Map();
+  const here = [];
+  for (const [first, ...rest] of files) {
+    if (rest.length) folders.set(first, [...(folders.get(first) || []), rest]);
+    else here.push({ type: 'file', name: first, path: path + '/' + first, ref: { kind: 'path', path: dir + sep + first } });
   }
-  return [...children, ...files.sort(byName)];
+  const dirs = [...folders].map(([name, sub]) => ({
+    type: 'dir', name, path: path + '/' + name, children: toTree(sub, dir + sep + name, path + '/' + name, sep),
+  }));
+  return [...dirs.sort(byName), ...here.sort(byName)];
 }
 
 export async function readEntry(entry) {
@@ -151,11 +154,14 @@ export function onOpenFile(handler) {
 }
 
 // The native title bar shows the document (and its unsaved dot), like document.title in a browser.
+let shownTitle = null;
 export function setWindowTitle(title) {
+  if (title === shownTitle) return; // called on every keystroke
+  shownTitle = title;
   getCurrentWindow().setTitle(title).catch(() => { /* window not ready */ });
 }
 
-export const isMac = /Mac/.test(navigator.userAgent);
+export { isMac } from '../i18n.js';
 
 // macOS menu bar with the app's commands. `cmd(name)` runs a command; `t` gives the labels.
 // Edit and Window use the system's own items, as the default Tauri menu did.

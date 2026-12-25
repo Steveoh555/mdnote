@@ -4,11 +4,10 @@ import './styles/app.css';
 import './styles/markdown.css';
 import './styles/print.css';
 
-import { t, setLanguage } from './i18n.js';
-import { loadSettings, saveSettings, saveDraft, loadDraft, clearDraft, loadRecent, addRecent, removeRecent } from './storage.js';
+import { t, setLanguage, isMac } from './i18n.js';
+import { loadSettings, saveSettings, saveDraft, loadDraft, clearDraft, discardDraft, loadRecent, addRecent, removeRecent } from './storage.js';
 import { computeStats } from './stats.js';
-import { renderMarkdown, renderMermaid } from './markdown.js';
-import { createEditor } from './editor.js';
+import { renderMarkdown, highlightCode, renderMermaid } from './markdown.js';
 import { fs, initFs } from './fs/index.js';
 import { buildHtmlDocument } from './export.js';
 import welcomeText from './welcome.md?raw';
@@ -17,7 +16,7 @@ if (import.meta.env.PROD && window.top !== window.self) {
   try { window.top.location = window.location.href; } catch { document.documentElement.hidden = true; }
 }
 
-const VERSION = '0.5.2';
+const VERSION = '0.5.3';
 const MD_FILE_RE = /\.(md|markdown|mdx|txt)$/i;
 const $ = (id) => document.getElementById(id);
 
@@ -46,6 +45,7 @@ const el = {
   previewPane: $('preview-pane'),
   preview: $('preview'),
   draftBanner: $('draft-banner'),
+  draftWhen: $('draft-when'),
   draftRestore: $('draft-restore'),
   draftDiscard: $('draft-discard'),
   extBanner: $('ext-banner'),
@@ -116,14 +116,35 @@ const state = {
   encoding: 'utf-8',
   bom: false,
   mtime: null,
-  extIgnored: false,
   dir: null,
   downloaded: false,
 };
 
-let editor;
 let renderTimer = null;
 let draftTimer = null;
+let docToken = 0; // changes whenever another document is shown; lets slow file work notice
+
+// CodeMirror is more than half of the app's code and the reading view does not need it, so
+// it loads after the document is on screen (or at once when an editing view is opened).
+let editor = null;
+let editorLoading = null;
+function loadEditor() {
+  editorLoading ??= import('./editor.js').then(({ createEditor }) => {
+    editor = createEditor(el.editorPane, {
+      doc: state.text,
+      onChange: onEditorChange,
+      onCursor: (l, c) => {
+        if (el.app.dataset.view !== 'read') el.cursorPos.textContent = t('stats.pos', { l, c });
+      },
+    });
+    editor.onScroll(syncPreviewToEditor);
+  }).catch((e) => {
+    console.error(e);
+    editorLoading = null; // try again next time
+    toast(String(e.message || e));
+  });
+  return editorLoading;
+}
 const media = window.matchMedia('(prefers-color-scheme: dark)');
 
 // ---------------------------------------------------------------- settings
@@ -173,6 +194,7 @@ media.addEventListener('change', () => {
 function setView(view) {
   if (!['read', 'edit', 'split'].includes(view)) view = 'read';
   el.app.dataset.view = view;
+  if (view !== 'edit') flushRender();
   el.viewSwitch.querySelectorAll('button').forEach((b) => {
     b.setAttribute('aria-selected', b.dataset.view === view ? 'true' : 'false');
   });
@@ -183,8 +205,13 @@ function setView(view) {
   el.fontGroupRead.hidden = view === 'edit';
   el.fontGroupEdit.hidden = view === 'read';
   if (mermaidPending && view !== 'edit') setTimeout(() => renderDiagrams(), 0);
-  if (view !== 'read') requestAnimationFrame(() => editor.focus());
-  if (!el.searchPanel.hidden) runSearch();
+  if (view !== 'read') {
+    loadEditor().then(() => requestAnimationFrame(() => {
+      if (el.app.dataset.view === 'read') return;
+      editor?.focus();
+      if (!el.searchPanel.hidden) runSearch();
+    }));
+  } else if (!el.searchPanel.hidden) runSearch();
 }
 
 function updateCursorVisibility() {
@@ -202,16 +229,21 @@ function updateFileName() {
 }
 
 function setDocument({ name, text, ref, key, encoding = 'utf-8', bom = false, mtime = null, dir = null }, { remember = true } = {}) {
+  docToken++;
+  // Timers of the previous document must not fire against this one.
+  clearTimeout(renderTimer);
+  renderTimer = null;
+  clearTimeout(draftTimer);
   state.dir = dir;
   state.downloaded = false;
   hideResume();
   state.encoding = encoding;
   state.bom = bom;
   state.mtime = mtime;
-  state.extIgnored = false;
   el.extBanner.hidden = true;
-  // Keep the editor on LF; remember the file's own line ending so saves round-trip unchanged.
-  state.eol = /\r\n/.test(text) ? '\r\n' : '\n';
+  // Keep the editor on LF; remember the file's own (prevailing) line ending for saving.
+  const crlf = text.split('\r\n').length - 1;
+  state.eol = crlf > (text.split('\n').length - 1) / 2 ? '\r\n' : '\n';
   text = text.replace(/\r\n?/g, '\n');
   state.name = name;
   state.text = text;
@@ -220,15 +252,29 @@ function setDocument({ name, text, ref, key, encoding = 'utf-8', bom = false, mt
   state.key = key;
   state.dirty = false;
   state.draftSaved = false;
-  editor.setText(text);
+  editor?.setText(text);
   updateFileName();
+  layOutLater(text.length);
   render(true);
   el.previewPane.scrollTop = 0;
   checkDraft();
   if (remember) rememberDoc();
   // Delayed so it wins over the generic "opened" toast shown by callers.
   if (encoding === 'euc-kr') setTimeout(() => toast(t('enc.eucKr'), 6000), 150);
+  else if (encoding === 'utf-16') setTimeout(() => toast(t('enc.utf16'), 6000), 150);
   else if (encoding === 'unknown') setTimeout(() => toast(t('enc.unknown'), 8000), 150);
+}
+
+// Laying out a long document takes most of the time it needs to open. For the first moments
+// only the blocks on screen are laid out; the rest follows once those (and the fonts) are drawn.
+function layOutLater(length) {
+  if (length < 30000) return;
+  const token = docToken;
+  el.preview.classList.add('opening');
+  requestAnimationFrame(() => setTimeout(async () => {
+    await document.fonts.ready;
+    if (token === docToken) el.preview.classList.remove('opening');
+  }, 50));
 }
 
 function onEditorChange(text) {
@@ -237,32 +283,39 @@ function onEditorChange(text) {
   state.draftSaved = false;
   updateFileName();
   clearTimeout(renderTimer);
-  renderTimer = setTimeout(() => render(), 140);
+  // The edit view hides the preview; only the outline waits for it there.
+  renderTimer = setTimeout(flushRender, el.app.dataset.view === 'edit' ? 500 : 140);
   clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {
-    if (state.dirty) {
-      saveDraft(state.key, state.text);
-      state.draftSaved = true;
-    } else {
-      clearDraft(state.key);
-    }
+    if (state.dirty) state.draftSaved = saveDraft(state.key, state.text, state.pendingDraft != null);
+    else if (state.pendingDraft == null) clearDraft(state.key);
     updateStats();
   }, 800);
 }
 
-function checkDraft() {
-  const draft = loadDraft(state.key);
-  if (draft && draft.text !== state.text) {
-    state.pendingDraft = draft.text;
-    el.draftBanner.hidden = false;
-  } else {
-    state.pendingDraft = null;
-    el.draftBanner.hidden = true;
-  }
+// Show the latest text now instead of after the typing pause.
+function flushRender() {
+  if (!renderTimer) return;
+  clearTimeout(renderTimer);
+  renderTimer = null;
+  render();
 }
 
-function confirmDiscard() {
-  return !state.dirty || window.confirm(t('confirm.discard'));
+function checkDraft() {
+  const draft = loadDraft(state.key);
+  offerDraft(draft && draft.text !== state.text ? draft : null);
+}
+
+function offerDraft(draft) {
+  state.pendingDraft = draft ? draft.text : null;
+  el.draftWhen.textContent = draft?.at ? `(${new Date(draft.at).toLocaleString(settings.lang)})` : '';
+  el.draftBanner.hidden = !draft;
+}
+
+// Always through fs.confirm: the desktop dialog plugin replaces window.confirm with an async
+// function, so calling that directly would count as "yes" without asking.
+async function confirmDiscard() {
+  return !state.dirty || fs.confirm(t('confirm.discard'), t('confirm.discardOk'), t('confirm.cancel'));
 }
 
 // ---------------------------------------------------------------- recent documents
@@ -294,19 +347,22 @@ function renderRecent(list = loadRecent()) {
 }
 
 async function openRecentItem(item, { quiet = false } = {}) {
-  if (!quiet && item.key !== state.key && !confirmDiscard()) return false;
+  if (!quiet && item.key !== state.key && !(await confirmDiscard())) return false;
+  const token = docToken;
   try {
     const doc = await fs.openRecent(item);
     if (!doc) return false;
+    if (quiet && (state.dirty || token !== docToken)) return true; // the user was faster
     setDocument(doc);
     state.activePath = null;
     highlightActiveFile();
     return true;
   } catch (e) {
     console.warn(e);
+    if (quiet) return false; // launch: maybe only a drive that is not connected yet
     hideResume();
     renderRecent(removeRecent(item.key));
-    if (!quiet) toast(t('recent.missing', { name: item.name }), 4000);
+    toast(t('recent.missing', { name: item.name }), 4000);
     return false;
   }
 }
@@ -344,6 +400,10 @@ async function restoreSession() {
     if (item) {
       if (await fs.canReopenSilently(item)) {
         if (await openRecentItem(item, { quiet: true })) return;
+        blankDocument({ remember: false });
+        offerDraft(loadDraft(last)); // unsaved work of the missing file, if any
+        toast(t('recent.unreachable', { name: item.name }), 6000);
+        return;
       } else {
         // The browser asks again for permission, which needs a click.
         blankDocument({ remember: false });
@@ -374,19 +434,21 @@ function resolveImage(src) {
 
 let mermaidPending = false;
 async function renderDiagrams() {
+  mermaidPending = false;
+  if (!el.preview.querySelector('pre.mermaid')) return;
   // Mermaid measures text while laying out; in a display:none pane every size is 0 and
   // the SVG comes out broken, so diagrams are drawn only once the preview is visible.
   if (el.previewPane.offsetParent === null) { mermaidPending = true; return; }
-  mermaidPending = false;
   await renderMermaid(el.preview, isDark());
   fitDiagrams();
 }
 
 async function render(immediate = false) {
   el.preview.innerHTML = renderMarkdown(state.text, { resolveImage });
+  blocks = null;
   buildOutline();
   updateStats();
-  await renderDiagrams();
+  await Promise.all([renderDiagrams(), highlightCode(el.preview).catch(console.warn)]);
   if (!el.searchPanel.hidden && el.app.dataset.view === 'read') markPreview(el.searchInput.value);
   if (immediate) updateActiveHeading();
 }
@@ -409,7 +471,8 @@ function buildOutline() {
     a.style.setProperty('--lvl', h.tagName[1]);
     a.addEventListener('click', (e) => {
       e.preventDefault();
-      h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (el.app.dataset.view === 'edit') editor?.scrollToLine(Number(h.dataset.line?.split(',')[0]) || 0);
+      else h.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
     el.outlineList.appendChild(a);
   });
@@ -445,7 +508,7 @@ function updateStats() {
 
 // Interactive bits inside the rendered document.
 el.preview.addEventListener('click', async (e) => {
-  const link = e.target.closest('a');
+  const link = e.target.closest('a, area');
   const href = link ? (link.getAttribute('href') || link.getAttribute('xlink:href') || '') : '';
   if (link && href.startsWith('#')) {
     e.preventDefault();
@@ -498,21 +561,24 @@ new MutationObserver(enableTaskBoxes).observe(el.preview, { childList: true });
 // items and fenced code inside the item come later, so they are never touched.
 function toggleTaskAtLines(start, end) {
   const lines = state.text.split('\n');
-  for (let i = start; i < Math.min(end, lines.length); i++) {
+  let from = 0;
+  for (let i = 0; i < Math.min(end, lines.length); from += lines[i].length + 1, i++) {
+    if (i < start) continue;
     const m = /^((?:\s*>)*\s*(?:[-*+]|\d+[.)])\s+)\[( |x|X)\](\s+|$)/.exec(lines[i]);
     if (!m) continue;
-    const checked = m[2] !== ' ';
-    lines[i] = lines[i].replace(/\[( |x|X)\]/, checked ? '[ ]' : '[x]');
-    const text = lines.join('\n');
-    editor.setText(text);
-    onEditorChange(text);
+    const at = from + m[1].length + 1;
+    const mark = m[2] === ' ' ? 'x' : ' ';
+    // One character changes, so the editor keeps its cursor, scroll position and undo steps.
+    if (editor) editor.replaceRange(at, at + 1, mark);
+    else onEditorChange(state.text.slice(0, at) + mark + state.text.slice(at + 1));
     return;
   }
+  render(); // no marker found for this box: put its tick back to what the text says
 }
 
 // ---------------------------------------------------------------- file ops
-function openTutorial(first, view = 'split') {
-  if (!first && !confirmDiscard()) return;
+async function openTutorial(first, view = 'split') {
+  if (!first && !(await confirmDiscard())) return;
   setDocument({ name: t('tutorialName'), text: welcomeText, ref: null, key: 'welcome' });
   state.activePath = null;
   highlightActiveFile();
@@ -520,7 +586,7 @@ function openTutorial(first, view = 'split') {
 }
 
 async function newDocument() {
-  if (!confirmDiscard()) return;
+  if (!(await confirmDiscard())) return;
   blankDocument();
   state.activePath = null;
   highlightActiveFile();
@@ -528,7 +594,7 @@ async function newDocument() {
 }
 
 async function openFile() {
-  if (!confirmDiscard()) return;
+  if (!(await confirmDiscard())) return;
   try {
     const doc = await fs.openFile();
     if (!doc) return;
@@ -551,36 +617,46 @@ async function saveFile() {
     toast(t('enc.blocked'), 5000);
     return saveFileAs();
   }
-  try {
-    if (state.ref && !state.extIgnored) {
+  return save(async () => {
+    if (state.ref) {
+      const token = docToken;
       const now = await fs.mtime(state.ref);
-      if (now != null && state.mtime != null && now !== state.mtime && !window.confirm(t('ext.confirmOverwrite'))) return;
+      if (now != null && state.mtime != null && now !== state.mtime
+        && !(await fs.confirm(t('ext.confirmOverwrite'), t('confirm.overwriteOk'), t('confirm.cancel')))) return null;
+      if (token !== docToken) return null;
     }
-    const result = await fs.saveFile(state.ref, state.name || t('untitled'), textForDisk(), { bom: state.bom });
-    if (!result) return;
-    afterSave(result);
-  } catch (e) {
-    console.error(e);
-    toast(t('toast.saveFailed'));
-  }
+    return (text) => fs.saveFile(state.ref, state.name || t('untitled'), text, { bom: state.bom });
+  });
 }
 
-async function saveFileAs() {
+function saveFileAs() {
+  return save(async () => (text) => fs.saveFileAs(state.name || t('untitled'), text, { bom: state.bom }));
+}
+
+// One save at a time. Typing goes on and another document may be opened while the file is
+// being written (or the dialog is open), so the result counts only for what was written.
+let saving = false;
+async function save(prepare) {
+  if (saving) return;
+  saving = true;
   try {
-    const result = await fs.saveFileAs(state.name || t('untitled'), textForDisk(), { bom: state.bom });
+    const write = await prepare();
+    if (!write) return;
+    const token = docToken;
+    const text = state.text;
+    const result = await write(state.eol === '\r\n' ? text.replace(/\n/g, '\r\n') : text);
     if (!result) return;
-    afterSave(result);
+    if (token === docToken) afterSave(result, text);
+    else toast(t('toast.saved'));
   } catch (e) {
     console.error(e);
     toast(t('toast.saveFailed'));
+  } finally {
+    saving = false;
   }
 }
 
-function textForDisk() {
-  return state.eol === '\r\n' ? state.text.replace(/\n/g, '\r\n') : state.text;
-}
-
-function afterSave(result) {
+function afterSave(result, text) {
   const oldKey = state.key;
   state.downloaded = !!result.downloaded;
   if (result.downloaded) toast(t('toast.downloaded', { name: result.name || state.name }), 6000);
@@ -589,15 +665,20 @@ function afterSave(result) {
   if (result.name) state.name = result.name;
   if (result.key) state.key = result.key;
   if (result.mtime != null) state.mtime = result.mtime;
+  if (result.dir) state.dir = result.dir;
   if (result.ref || result.key) state.encoding = 'utf-8';
-  state.extIgnored = false;
   el.extBanner.hidden = true;
-  state.savedText = state.text;
-  state.dirty = false;
+  state.savedText = text;
+  state.dirty = state.text !== text;
   state.draftSaved = false;
+  clearTimeout(draftTimer);
   // "Save as" moves the document to a new key; the draft under the old key is done with too.
-  clearDraft(oldKey);
-  clearDraft(state.key);
+  // A recovered draft that is still on offer stays: the user has not answered that yet.
+  const offered = state.pendingDraft != null;
+  clearDraft(oldKey, offered);
+  if (state.key !== oldKey) clearDraft(state.key);
+  // A download may still be cancelled in the browser, so its draft stays until the next edit.
+  if (state.dirty || result.downloaded) saveDraft(state.key, state.text, offered);
   if (!result.downloaded) rememberDoc();
   updateFileName();
   updateStats();
@@ -619,7 +700,7 @@ async function openFolder() {
 }
 
 async function openEntry(entry) {
-  if (!confirmDiscard()) return;
+  if (!(await confirmDiscard())) return;
   try {
     const doc = await fs.readEntry(entry);
     setDocument(doc);
@@ -716,23 +797,28 @@ function closeSearch() {
   el.searchPanel.hidden = true;
   el.btnSearch.classList.remove('active');
   unmarkPreview();
-  editor.setQuery('');
-  if (el.app.dataset.view !== 'read') editor.focus();
+  editor?.setQuery('');
+  if (el.app.dataset.view !== 'read') editor?.focus();
 }
 
 function runSearch() {
   const term = el.searchInput.value;
   if (el.app.dataset.view === 'read') {
-    editor.setQuery('');
+    editor?.setQuery('');
     const n = markPreview(term);
     if (n) gotoPreviewMatch(0);
     el.searchCount.textContent = term ? `${n ? previewMarkIndex + 1 : 0}/${n}` : '';
-  } else {
+  } else if (editor) {
     unmarkPreview();
-    const n = editor.setQuery(term, el.replaceInput.value);
-    el.searchCount.textContent = term ? String(n) : '';
-    if (term && n) editor.findNext();
+    if (countMatches()) editor.findHere();
   }
+}
+
+function countMatches() {
+  const term = el.searchInput.value;
+  const n = editor.setQuery(term, el.replaceInput.value);
+  el.searchCount.textContent = term ? String(n) : '';
+  return n;
 }
 
 function searchNext(backwards = false) {
@@ -740,7 +826,7 @@ function searchNext(backwards = false) {
     if (!previewMarks.length) return;
     gotoPreviewMatch((previewMarkIndex + (backwards ? -1 : 1) + previewMarks.length) % previewMarks.length);
     el.searchCount.textContent = `${previewMarkIndex + 1}/${previewMarks.length}`;
-  } else {
+  } else if (editor) {
     backwards ? editor.findPrev() : editor.findNext();
   }
 }
@@ -797,12 +883,25 @@ function gotoPreviewMatch(i) {
 }
 
 // ---------------------------------------------------------------- export
+// Diagrams are drawn only while the preview is visible (see renderDiagrams).
+async function finishPreview() {
+  flushRender();
+  await highlightCode(el.preview).catch(console.warn);
+  if (!mermaidPending) return;
+  setView('read');
+  await renderDiagrams();
+}
+
 async function exportHtml() {
+  await finishPreview();
   const title = (state.name || t('untitled')).replace(MD_FILE_RE, '');
   // Leave out on-screen helpers: zoom buttons and search highlights.
   const body = el.preview.cloneNode(true);
   body.querySelectorAll('.zoom-btn').forEach((n) => n.remove());
   body.querySelectorAll('mark').forEach((m) => m.replaceWith(document.createTextNode(m.textContent)));
+  // On screen, images of a desktop document point into the app; the file gets the original path.
+  body.querySelectorAll('img[data-src]').forEach((i) => { i.setAttribute('src', i.dataset.src); i.removeAttribute('data-src'); });
+  makeLinksPortable(body);
   const html = buildHtmlDocument({
     title,
     bodyHtml: body.innerHTML,
@@ -814,7 +913,20 @@ async function exportHtml() {
   toast(fs.isTauri() ? t('toast.exported') : t('toast.exportedDownload', { name: title + '.html' }), 5000);
 }
 
-function exportPdf() {
+// The file is opened from a disk, where "//host/x" means a network share, not https.
+function makeLinksPortable(body) {
+  for (const n of body.querySelectorAll('*')) {
+    for (const name of ['src', 'href', 'xlink:href']) {
+      const url = n.getAttribute(name)?.trim();
+      if (!url) continue;
+      if (/^[\\/]{2}/.test(url)) n.setAttribute(name, 'https://' + url.replace(/^[\\/]+/, ''));
+      else if (n.matches('a, area') && !/^(https?:|mailto:|#)/i.test(url)) n.removeAttribute(name);
+    }
+  }
+}
+
+async function exportPdf() {
+  await finishPreview();
   window.print();
 }
 
@@ -914,12 +1026,12 @@ const FORMAT_ACTIONS = {
 el.fmtToolbar.addEventListener('mousedown', (e) => { if (e.target.closest('.fmt-btn')) e.preventDefault(); }); // keep editor focus
 el.fmtToolbar.addEventListener('click', (e) => {
   const b = e.target.closest('[data-fmt]');
-  if (b) FORMAT_ACTIONS[b.dataset.fmt]?.();
+  if (b && editor) FORMAT_ACTIONS[b.dataset.fmt]?.();
 });
 
 // ---------------------------------------------------------------- keyboard
 window.addEventListener('keydown', (e) => {
-  const mod = e.ctrlKey || e.metaKey;
+  const mod = isMac ? e.metaKey : e.ctrlKey; // Ctrl+letter moves the cursor on a Mac
   if (e.key === 'Escape') {
     if (!el.searchPanel.hidden) { closeSearch(); e.preventDefault(); }
     if (!el.exportMenu.hidden) toggleMenu(false);
@@ -933,7 +1045,7 @@ window.addEventListener('keydown', (e) => {
     if (z) { e.preventDefault(); setZoom(zoom.scale * z); } else if (k === '0') { e.preventDefault(); fitZoom(); }
     return;
   }
-  const inEditor = el.app.dataset.view !== 'read';
+  const inEditor = el.app.dataset.view !== 'read' && editor && !e.shiftKey;
   const map = {
     o: openFile,
     s: e.shiftKey ? saveFileAs : saveFile,
@@ -961,7 +1073,7 @@ window.addEventListener('keydown', (e) => {
 let lastCommand = { name: '', at: 0 };
 function runCommand(name, fn) {
   const now = Date.now();
-  if (lastCommand.name === name && now - lastCommand.at < 400) return;
+  if (name in MENU_COMMANDS && lastCommand.name === name && now - lastCommand.at < 400) return;
   lastCommand = { name, at: now };
   fn();
 }
@@ -978,15 +1090,16 @@ el.searchInput.addEventListener('input', runSearch);
 el.searchInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); searchNext(e.shiftKey); }
 });
-el.replaceInput.addEventListener('input', () => editor.setQuery(el.searchInput.value, el.replaceInput.value));
+el.replaceInput.addEventListener('input', () => editor?.setQuery(el.searchInput.value, el.replaceInput.value));
 el.replaceInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.preventDefault(); editor.replaceOne(); runSearch(); }
+  if (e.key === 'Enter' && editor) { e.preventDefault(); editor.replaceOne(); countMatches(); }
 });
 el.searchNext.addEventListener('click', () => searchNext(false));
 el.searchPrev.addEventListener('click', () => searchNext(true));
 el.searchClose.addEventListener('click', closeSearch);
-el.replaceOne.addEventListener('click', () => { editor.replaceOne(); runSearch(); });
-el.replaceAll.addEventListener('click', () => { editor.replaceAll(); runSearch(); });
+// replaceOne already moves on to the next match; searching again would skip it.
+el.replaceOne.addEventListener('click', () => { if (editor) { editor.replaceOne(); countMatches(); } });
+el.replaceAll.addEventListener('click', () => { if (editor) { editor.replaceAll(); countMatches(); } });
 
 el.btnSearch.addEventListener('click', () => (el.searchPanel.hidden ? openSearch() : closeSearch()));
 el.btnSettings.addEventListener('click', () => el.settingsDialog.showModal());
@@ -1005,16 +1118,15 @@ el.viewSwitch.addEventListener('click', (e) => {
 });
 el.draftRestore.addEventListener('click', () => {
   if (state.pendingDraft == null) return;
-  editor.setText(state.pendingDraft);
-  onEditorChange(state.pendingDraft);
-  state.pendingDraft = null;
-  el.draftBanner.hidden = true;
+  const text = state.pendingDraft;
+  offerDraft(null);
+  if (editor) editor.replaceRange(0, state.text.length, text);
+  else onEditorChange(text);
   if (el.app.dataset.view === 'read') setView('edit');
 });
 el.draftDiscard.addEventListener('click', () => {
-  clearDraft(state.key);
-  state.pendingDraft = null;
-  el.draftBanner.hidden = true;
+  discardDraft(state.key);
+  if (state.dirty) offerDraft(null); else checkDraft();
 });
 
 // Drag & drop a file onto the window.
@@ -1032,7 +1144,7 @@ window.addEventListener('drop', async (e) => {
   // Ask for the handle before anything else: drop data is only readable during the event.
   const item = e.dataTransfer.items?.[0];
   const pending = item?.getAsFileSystemHandle ? item.getAsFileSystemHandle().catch(() => null) : Promise.resolve(null);
-  if (!confirmDiscard()) return;
+  if (!(await confirmDiscard())) return;
   try {
     const handle = await pending;
     const doc = await fs.docFromDrop(file, handle?.kind === 'file' ? handle : null);
@@ -1049,7 +1161,7 @@ window.addEventListener('drop', async (e) => {
 
 window.addEventListener('beforeunload', (e) => {
   if (state.dirty) {
-    saveDraft(state.key, state.text);
+    saveDraft(state.key, state.text, state.pendingDraft != null);
     e.preventDefault();
     e.returnValue = '';
   }
@@ -1068,16 +1180,18 @@ function toast(msg, ms = 2400) {
 let syncLock = 0;
 const isSplit = () => el.app.dataset.view === 'split';
 
+let blocks = null; // collected once per render, not on every scroll event
 function lineBlocks() {
-  return [...el.preview.querySelectorAll('[data-line]')].map((n) => {
+  blocks ??= [...el.preview.querySelectorAll('[data-line]')].map((n) => {
     const [a, b] = n.dataset.line.split(',').map(Number);
     return { el: n, start: a, end: b };
   });
+  return blocks;
 }
 
 // Preview scrolled -> move the editor to the same source line.
 function syncEditorToPreview() {
-  if (!isSplit() || syncLock) return;
+  if (!isSplit() || syncLock || !editor) return;
   const blocks = lineBlocks();
   if (!blocks.length) return;
   const paneTop = el.previewPane.getBoundingClientRect().top;
@@ -1115,7 +1229,7 @@ el.previewPane.addEventListener('scroll', syncEditorToPreview, { passive: true }
 
 // Selecting text in the preview selects the same text in the editor.
 function syncSelectionToEditor() {
-  if (!isSplit()) return;
+  if (!isSplit() || !editor) return;
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount) { editor.clearSynced(); return; }
   const range = sel.getRangeAt(0);
@@ -1174,35 +1288,42 @@ el.preview.addEventListener('keyup', (e) => { if (e.shiftKey) syncSelectionToEdi
 // ---------------------------------------------------------------- external changes
 let extChecking = false;
 async function checkExternalChange() {
-  if (extChecking || !state.ref || state.mtime == null || state.extIgnored) return;
+  if (extChecking || saving || !state.ref || state.mtime == null) return;
   extChecking = true;
+  const token = docToken;
   try {
     const now = await fs.mtime(state.ref);
-    if (now == null || now === state.mtime) return;
-    if (!state.dirty) {
-      await reloadFromDisk();
-    } else {
-      el.extBanner.hidden = false;
-    }
+    if (now == null || now === state.mtime || token !== docToken || saving) return;
+    if (!state.dirty) await reloadFromDisk(true);
+    else el.extBanner.hidden = false;
   } catch { /* file may be gone; leave as is */ } finally { extChecking = false; }
 }
 
-async function reloadFromDisk() {
+async function reloadFromDisk(auto = false) {
+  const token = docToken;
   const doc = await fs.reread(state.ref, state.key);
-  if (!doc) return;
+  if (!doc || token !== docToken) return;
+  if (auto && state.dirty) { el.extBanner.hidden = false; return; } // typing began meanwhile
   const scroll = el.previewPane.scrollTop;
-  const view = el.app.dataset.view;
+  const line = editor?.topLine().line;
   setDocument({ ...doc, name: doc.name || state.name, key: state.key });
+  el.preview.classList.remove('opening'); // real heights, so the old position still fits
+  if (line) editor.showLine(line);
   el.previewPane.scrollTop = scroll;
-  if (view !== 'read') editor.focus();
+  if (el.app.dataset.view !== 'read') editor?.focus();
   toast(t('ext.reloaded'));
 }
 
-el.extReload.addEventListener('click', () => { el.extBanner.hidden = true; reloadFromDisk(); });
+el.extReload.addEventListener('click', () => {
+  el.extBanner.hidden = true;
+  reloadFromDisk().catch((e) => toast(String(e.message || e)));
+});
 el.extIgnore.addEventListener('click', async () => {
   el.extBanner.hidden = true;
-  state.extIgnored = true; // keep editing; the next save overwrites without asking again
-  state.mtime = await fs.mtime(state.ref);
+  // Keep editing: this version on disk may be overwritten; a later change asks again.
+  const token = docToken;
+  const now = await fs.mtime(state.ref);
+  if (token === docToken) state.mtime = now;
 });
 window.addEventListener('focus', checkExternalChange);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkExternalChange(); });
@@ -1211,15 +1332,7 @@ setInterval(checkExternalChange, 3000);
 // ---------------------------------------------------------------- boot
 async function boot() {
   await initFs();
-  editor = createEditor(el.editorPane, {
-    doc: '',
-    onChange: onEditorChange,
-    onCursor: (l, c) => {
-      if (el.app.dataset.view !== 'read') el.cursorPos.textContent = t('stats.pos', { l, c });
-    },
-  });
-  editor.onScroll(syncPreviewToEditor);
-  if (import.meta.env.DEV) window.__mdnote = { editor, syncEditorToPreview, syncPreviewToEditor, syncSelectionToEditor, lineBlocks, renderDiagrams, pending: () => mermaidPending, setDocument, state, openZoom };
+  if (import.meta.env.DEV) window.__mdnote = { get editor() { return editor; }, loadEditor, syncEditorToPreview, syncPreviewToEditor, syncSelectionToEditor, lineBlocks, renderDiagrams, pending: () => mermaidPending, setDocument, state, openZoom };
   applySettings();
   if (!fs.capabilities.folders) el.sidebarNote.hidden = false;
   setView(settings.view || 'read');
@@ -1231,12 +1344,29 @@ async function boot() {
     // Someone who starts by opening a file already knows what they want; the guide stays in Settings.
     settings.tutorialSeen = true;
     persistSettings();
-  } else {
+  } else if (!state.dirty && docToken === 0) {
     await restoreSession();
   }
   const qs = new URLSearchParams(location.search);
   if (qs.get('view')) setView(qs.get('view'));
   if (qs.has('outline')) setOutlineVisible(qs.get('outline') !== '0');
+
+  // The document is on screen; now the parts it did not need.
+  if (native && settings.lastFolder) restoreFolder();
+  if (window.requestIdleCallback) requestIdleCallback(loadEditor, { timeout: 2000 });
+  else setTimeout(loadEditor, 300);
+}
+
+async function restoreFolder() {
+  try {
+    const folder = await native.openFolderPath(settings.lastFolder);
+    if (state.folder) return; // another one was opened meanwhile
+    state.folder = folder;
+    renderSidebar();
+  } catch {
+    settings.lastFolder = null;
+    persistSettings();
+  }
 }
 
 // ---------------------------------------------------------------- desktop (Tauri) hooks
@@ -1244,7 +1374,7 @@ let native = null;
 async function initNative() {
   native = await import('./fs/tauri.js');
   const openPath = async (path, view = 'read') => {
-    if (!confirmDiscard()) return false;
+    if (!(await confirmDiscard())) return false;
     try {
       setDocument(await native.openPath(path));
       state.activePath = null;
@@ -1256,7 +1386,7 @@ async function initNative() {
       return false;
     }
   };
-  native.onOpenFile(openPath);
+  const listening = native.onOpenFile((path) => openPath(path));
   if (native.isMac) native.installMacMenu(menuCommand, t).catch(console.warn);
   native.onDrop({
     enter: () => el.app.classList.add('dragging'),
@@ -1269,15 +1399,7 @@ async function initNative() {
       if (await openPath(path, null)) toast(t('toast.opened', { name }));
     },
   });
-  if (settings.lastFolder) {
-    try {
-      state.folder = await native.openFolderPath(settings.lastFolder);
-      renderSidebar();
-    } catch {
-      settings.lastFolder = null;
-      persistSettings();
-    }
-  }
+  await listening; // from launch_file on, further files arrive as events
   const launch = await native.launchFile();
   return launch ? openPath(launch) : false;
 }
@@ -1319,6 +1441,8 @@ function openZoom(svg) {
   clone.removeAttribute('style');
   clone.removeAttribute('width');
   clone.removeAttribute('height');
+  // The viewer only shows the diagram; its links work in the document.
+  clone.querySelectorAll('a, area').forEach((n) => { n.removeAttribute('href'); n.removeAttribute('xlink:href'); });
   zoom.svg = clone;
   el.zoomStage.replaceChildren(clone);
   el.zoomDialog.showModal();

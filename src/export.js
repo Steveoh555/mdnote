@@ -9,6 +9,7 @@ export function buildHtmlDocument({ title, bodyHtml, dark, lang }) {
 <html lang="${lang}" data-theme="${dark ? 'dark' : 'light'}">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src * data:; style-src 'unsafe-inline'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <style>

@@ -96,6 +96,11 @@ const dict = {
     'toast.exported': '내보냈습니다.',
     'toast.folderOpened': '폴더를 열었습니다: {name}',
     'confirm.discard': '저장하지 않은 변경 사항이 있습니다. 버리고 계속할까요?',
+    'confirm.discardOk': '버리기',
+    'confirm.overwriteOk': '덮어쓰기',
+    'confirm.cancel': '취소',
+    'recent.unreachable': "지난번에 보던 '{name}' 파일을 열 수 없습니다. 옮기거나 지우지 않았는지 확인해 주세요.",
+    'enc.utf16': 'UTF-16 파일입니다. 저장하면 UTF-8로 변환됩니다.',
     'menu.settings': '설정…',
     'menu.file': '파일',
     'menu.edit': '편집',
@@ -229,6 +234,11 @@ const dict = {
     'toast.exported': 'Exported.',
     'toast.folderOpened': 'Folder opened: {name}',
     'confirm.discard': 'You have unsaved changes. Discard them and continue?',
+    'confirm.discardOk': 'Discard',
+    'confirm.overwriteOk': 'Overwrite',
+    'confirm.cancel': 'Cancel',
+    'recent.unreachable': "Couldn't open '{name}', your last document. It may have been moved or deleted.",
+    'enc.utf16': 'This is a UTF-16 file. Saving converts it to UTF-8.',
     'menu.settings': 'Settings…',
     'menu.file': 'File',
     'menu.edit': 'Edit',
@@ -269,7 +279,7 @@ const dict = {
 
 let current = 'ko';
 // Mac keyboards: show ⌘ instead of Ctrl (the shortcuts already accept metaKey).
-const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
+export const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
 const keys = (s) => (isMac ? s.replace(/Ctrl\+Shift\+/g, '⇧⌘').replace(/Ctrl\+/g, '⌘') : s);
 
 export function setLanguage(lang) {

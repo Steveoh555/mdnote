@@ -19,6 +19,7 @@ export async function initFs() {
 
 export const fs = {
   get capabilities() { return backend.capabilities; },
+  confirm: (...a) => backend.confirm(...a),
   openFile: (...a) => backend.openFile(...a),
   saveFile: (...a) => backend.saveFile(...a),
   saveFileAs: (...a) => backend.saveFileAs(...a),

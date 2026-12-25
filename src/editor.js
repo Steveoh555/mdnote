@@ -75,52 +75,60 @@ const syncedField = StateField.define({
 });
 
 export function createEditor(parent, { doc, onChange, onCursor }) {
-  const state = EditorState.create({
-    doc,
-    extensions: [
-      lineNumbers(),
-      highlightActiveLineGutter(),
-      highlightActiveLine(),
-      history(),
-      drawSelection(),
-      dropCursor(),
-      rectangularSelection(),
-      crosshairCursor(),
-      indentUnit.of('  '),
-      EditorState.tabSize.of(2),
-      EditorView.lineWrapping,
-      markdown({ base: markdownLanguage }),
-      syntaxHighlighting(mdHighlight),
-      editorTheme,
-      search({ top: true }),
-      syncedField,
-      EditorView.domEventHandlers({
-        mousedown: (e, v) => { v.dispatch({ effects: setSynced.of(null) }); },
-        keydown: (e, v) => { v.dispatch({ effects: setSynced.of(null) }); },
-      }),
-      keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
-      EditorView.updateListener.of((u) => {
-        if (u.docChanged) onChange(u.state.doc.toString());
-        if (u.selectionSet || u.docChanged) {
-          const pos = u.state.selection.main.head;
-          const line = u.state.doc.lineAt(pos);
-          onCursor(line.number, pos - line.from + 1);
-        }
-      }),
-    ],
-  });
+  const extensions = [
+    lineNumbers(),
+    highlightActiveLineGutter(),
+    highlightActiveLine(),
+    history(),
+    drawSelection(),
+    dropCursor(),
+    rectangularSelection(),
+    crosshairCursor(),
+    indentUnit.of('  '),
+    EditorState.tabSize.of(2),
+    EditorView.lineWrapping,
+    markdown({ base: markdownLanguage }),
+    syntaxHighlighting(mdHighlight),
+    editorTheme,
+    search({ top: true }),
+    syncedField,
+    EditorView.domEventHandlers({
+      mousedown: (e, v) => { v.dispatch({ effects: setSynced.of(null) }); },
+      keydown: (e, v) => { v.dispatch({ effects: setSynced.of(null) }); },
+      // A dropped file is opened by the window handler; without this CodeMirror would also
+      // paste its text into the current document.
+      drop: (e) => !!e.dataTransfer?.files?.length,
+    }),
+    // Mod-i would select the surrounding paragraph before our italic command runs.
+    keymap.of([indentWithTab, ...defaultKeymap.filter((b) => b.key !== 'Mod-i'), ...historyKeymap]),
+    EditorView.updateListener.of((u) => {
+      if (u.docChanged) onChange(u.state.doc.toString());
+      if (u.selectionSet || u.docChanged) {
+        const pos = u.state.selection.main.head;
+        const line = u.state.doc.lineAt(pos);
+        onCursor(line.number, pos - line.from + 1);
+      }
+    }),
+  ];
 
-  const view = new EditorView({ state, parent });
+  const view = new EditorView({ state: EditorState.create({ doc, extensions }), parent });
 
   const api = {
     view,
+    // Show another document. A fresh state, so undo can never bring back the previous
+    // document's text, and onChange stays quiet (nothing was edited).
     setText(text) {
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: text },
-        selection: { anchor: 0 },
-      });
+      view.setState(EditorState.create({ doc: text, extensions }));
       view.scrollDOM.scrollTop = 0;
     },
+    // Bring a 0-based source line to the top; unlike scrollToLine this waits for real line
+    // heights, so it also works right after setText.
+    showLine(line0) {
+      const { doc } = view.state;
+      view.dispatch({ effects: EditorView.scrollIntoView(doc.line(Math.min(doc.lines, line0 + 1)).from, { y: 'start' }) });
+    },
+    // Change part of the current document (undoable, reported through onChange).
+    replaceRange(from, to, insert) { view.dispatch({ changes: { from, to, insert } }); },
     focus: () => view.focus(),
     undo: () => { undo(view); view.focus(); },
     redo: () => { redo(view); view.focus(); },
@@ -168,11 +176,16 @@ export function createEditor(parent, { doc, onChange, onCursor }) {
 
     // --- search bridge ----------------------------------------------------
     setQuery(term, replace = '') {
-      const q = new SearchQuery({ search: term, replace, caseSensitive: false });
+      const q = new SearchQuery({ search: term, replace, caseSensitive: false, literal: true });
       view.dispatch({ effects: setSearchQuery.of(q) });
       return term ? countMatches(view, q) : 0;
     },
     findNext: () => findNext(view),
+    // The match at or after the start of the selection (stays put while a term is being typed).
+    findHere() {
+      view.dispatch({ selection: { anchor: view.state.selection.main.from } });
+      findNext(view);
+    },
     findPrev: () => findPrevious(view),
     replaceOne: () => replaceNext(view),
     replaceAll: () => replaceAll(view),

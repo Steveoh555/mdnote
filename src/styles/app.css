@@ -185,6 +185,8 @@ kbd { font: 11px var(--font-ui); color: var(--text-faint); }
   padding: 36px 40px 45vh;
 }
 .app[data-view="split"] .md#preview { padding: 28px 32px 45vh; }
+/* First moments of a long document (layOutLater in main.js): off-screen blocks wait. */
+.md#preview.opening > * { content-visibility: auto; contain-intrinsic-size: auto 60px; }
 
 .draft-banner {
   display: flex; align-items: center; gap: 10px;

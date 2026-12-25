@@ -11,6 +11,10 @@ export const capabilities = {
   folders: typeof window.showDirectoryPicker === 'function',
 };
 
+export async function confirm(message) {
+  return window.confirm(message);
+}
+
 export async function openFile() {
   if (window.showOpenFilePicker) {
     let handles;

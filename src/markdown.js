@@ -1,9 +1,10 @@
 import MarkdownIt from 'markdown-it';
-import hljs from 'highlight.js/lib/common';
 import { t } from './i18n.js';
 
 const escapeHtml = (s) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+let hljs = null; // loaded by highlightCode, once a document with code is on screen
 
 const md = new MarkdownIt({
   html: false,
@@ -15,14 +16,12 @@ const md = new MarkdownIt({
     if (language === 'mermaid') {
       return `<pre class="mermaid">${escapeHtml(code)}</pre>`;
     }
-    let body;
-    if (language && hljs.getLanguage(language)) {
-      body = hljs.highlight(code, { language, ignoreIllegals: true }).value;
-    } else {
-      body = escapeHtml(code);
-    }
+    const waits = language && !hljs ? ` data-lang="${escapeHtml(language)}"` : '';
+    const body = hljs?.getLanguage(language)
+      ? hljs.highlight(code, { language, ignoreIllegals: true }).value
+      : escapeHtml(code);
     const label = language ? `<span class="code__lang">${escapeHtml(language)}</span>` : '';
-    return `<pre class="code">${label}<button class="code__copy" type="button" data-copy>${t('code.copy')}</button><code class="hljs">${body}</code></pre>`;
+    return `<pre class="code">${label}<button class="code__copy" type="button" data-copy>${t('code.copy')}</button><code class="hljs"${waits}>${body}</code></pre>`;
   },
 });
 
@@ -30,7 +29,8 @@ const md = new MarkdownIt({
 md.block.ruler.before('hr', 'front_matter', (state, startLine, endLine, silent) => {
   if (startLine !== 0) return false;
   const lineText = (n) => state.src.slice(state.bMarks[n] + state.tShift[n], state.eMarks[n]);
-  if (lineText(0).trim() !== '---') return false;
+  // A key right after the opening line tells front matter from a document that starts with a rule.
+  if (lineText(0).trim() !== '---' || endLine < 2 || !/^[A-Za-z0-9_\-.]+\s*:/.test(lineText(1))) return false;
   let close = -1;
   for (let n = 1; n < endLine; n++) {
     const t = lineText(n).trim();
@@ -116,6 +116,7 @@ md.renderer.rules.link_open = (tokens, idx, opts, env, self) => {
   if (/^https?:\/\//i.test(href)) {
     tokens[idx].attrSet('target', '_blank');
     tokens[idx].attrSet('rel', 'noopener noreferrer');
+    if (!tokens[idx].attrGet('title')) tokens[idx].attrSet('title', href); // the desktop window has no status bar
   }
   return defaultLinkOpen(tokens, idx, opts, env, self);
 };
@@ -126,7 +127,10 @@ md.renderer.rules.image = (tokens, idx, opts, env, self) => {
   const src = tokens[idx].attrGet('src') || '';
   if (env?.resolveImage && src && !/^(https?:|data:|blob:|asset:|\/\/|#)/i.test(src)) {
     const resolved = env.resolveImage(src);
-    if (resolved) tokens[idx].attrSet('src', resolved);
+    if (resolved) {
+      tokens[idx].attrSet('src', resolved);
+      tokens[idx].attrSet('data-src', src); // for the HTML export
+    }
   }
   return defaultImage(tokens, idx, opts, env, self);
 };
@@ -159,20 +163,46 @@ export function renderMarkdown(text, env = {}) {
   return md.render(text, env);
 }
 
+// Colour the code blocks that were rendered before highlight.js was there.
+export async function highlightCode(container) {
+  if (!container.querySelector('code[data-lang]')) return;
+  hljs ??= (await import('highlight.js/lib/common')).default;
+  for (const code of container.querySelectorAll('code[data-lang]')) {
+    const language = code.dataset.lang;
+    code.removeAttribute('data-lang');
+    if (hljs.getLanguage(language)) code.innerHTML = hljs.highlight(code.textContent, { language, ignoreIllegals: true }).value;
+  }
+}
+
 let mermaidModule = null;
+const drawn = new Map(); // theme + source -> finished SVG, so unchanged diagrams are not laid out again
 export async function renderMermaid(container, dark) {
-  const nodes = container.querySelectorAll('pre.mermaid');
-  if (!nodes.length) return;
+  const todo = [];
+  for (const node of container.querySelectorAll('pre.mermaid:not([data-processed])')) {
+    const key = dark + node.textContent;
+    if (drawn.has(key)) {
+      node.innerHTML = drawn.get(key);
+      node.dataset.processed = 'true';
+    } else todo.push({ node, key });
+  }
+  if (!todo.length) return;
   if (!mermaidModule) mermaidModule = (await import('mermaid')).default;
-  mermaidModule.initialize({
-    startOnLoad: false,
-    theme: dark ? 'dark' : 'neutral',
-    securityLevel: 'strict',
-    fontFamily: 'inherit',
-  });
   try {
-    await mermaidModule.run({ nodes, suppressErrors: true });
+    mermaidModule.mermaidAPI.reset(); // drop settings a previous document's diagram left behind
+    mermaidModule.initialize({
+      startOnLoad: false,
+      theme: dark ? 'dark' : 'neutral',
+      securityLevel: 'strict',
+      fontFamily: 'inherit',
+      // Labels are text: no controls, links or styles from the document, and diagrams may not
+      // change these settings themselves (the first six are Mermaid's own defaults).
+      dompurifyConfig: { FORBID_TAGS: ['style', 'form', 'input', 'button', 'select', 'textarea', 'area', 'map', 'a'], FORBID_ATTR: ['style', 'id', 'name'] },
+      secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'suppressErrorRendering', 'maxEdges', 'themeCSS', 'dompurifyConfig'],
+    });
+    await mermaidModule.run({ nodes: todo.map((d) => d.node), suppressErrors: true });
   } catch {
     /* mermaid reports syntax errors inline */
   }
+  if (drawn.size > 100) drawn.clear();
+  for (const { node, key } of todo) if (node.querySelector('svg')) drawn.set(key, node.innerHTML);
 }
